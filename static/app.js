@@ -896,7 +896,7 @@ async function loadPortActivity() {
   const hours = parseInt(document.querySelector('.time-range-btn.active')?.dataset.hours || '24');
 
   setBtn('btnLoadFlows', true, '<span class="spinner-border spinner-border-sm me-1"></span>Querying SSP…');
-  setStatus('sspFlowStatus', 'Connecting via SSPI — may take 30–60 s…', '');
+  setStatus('sspFlowStatus', 'Querying SSP flow API — may take 10–30 s…', '');
   document.getElementById('portSuggestionsArea').classList.add('d-none');
   document.getElementById('btnApplyAll').classList.add('d-none');
 
