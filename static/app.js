@@ -896,7 +896,7 @@ async function loadPortActivity() {
   const hours = parseInt(document.querySelector('.time-range-btn.active')?.dataset.hours || '24');
 
   setBtn('btnLoadFlows', true, '<span class="spinner-border spinner-border-sm me-1"></span>Querying SSP…');
-  setStatus('sspFlowStatus', 'Connecting via SSPI — may take 30–60 s…', '');
+  setStatus('sspFlowStatus', 'Querying SSP flow API — may take 10–30 s…', '');
   document.getElementById('portSuggestionsArea').classList.add('d-none');
   document.getElementById('btnApplyAll').classList.add('d-none');
 
@@ -938,9 +938,6 @@ function _aggregatePorts(ports) {
     const aid = String(row.appId || '');
     if (aid && aid !== 'UNKNOWN' && /[a-zA-Z]/.test(aid)) e.appIds.add(aid);
   }
-  const _PORT_APP = { '80':'HTTP','8080':'HTTP','443':'HTTPS','8443':'HTTPS',
-    '22':'SSH','21':'FTP','3389':'RDP','5985':'WinRM','5432':'PostgreSQL',
-    '3306':'MySQL','1433':'MSSQL','6379':'Redis','27017':'MongoDB' };
   return [...map.values()]
     .sort((a, b) => b.count - a.count)
     .map(e => {
@@ -950,7 +947,7 @@ function _aggregatePorts(ports) {
       // Deduplicate resolved names (e.g. TLS_V12+TLS_V13 both → "TLS 1.x")
       const uniqueApps = [...new Set(resolvedApps)];
       const dpiLabel = uniqueApps.join(' / ');
-      const app = dpiLabel || _PORT_APP[e.port] || '';
+      const app = dpiLabel || 'No App ID';
       return { proto: e.proto, port: e.port, count: e.count, app };
     });
 }
@@ -1040,13 +1037,19 @@ function renderPortSuggestions(results, hours) {
     if (!portEntries.length) {
       html += '<p class="text-muted small mb-0 fst-italic">No flows found in this window.</p>';
     } else {
+      html += `
+        <div class="d-flex align-items-center gap-2 mb-1 pb-1 border-bottom small text-muted">
+          <span style="min-width:5.5rem">Proto:Port</span>
+          <span style="min-width:14rem">App ID</span>
+          <span class="text-end" style="min-width:3.5rem">Flows</span>
+        </div>`;
       portEntries.forEach(({ proto, port, app, totalCount, hosts }) => {
         html += `
           <div class="mb-3">
             <div class="d-flex align-items-center gap-2 mb-1 flex-wrap">
-              <span class="fw-semibold font-monospace text-primary">${escHtml(proto)}:${escHtml(port)}</span>
-              ${app ? `<span class="text-muted small">${escHtml(app)}</span>` : ''}
-              <span class="text-muted small">${totalCount.toLocaleString()}×</span>
+              <span class="fw-semibold font-monospace text-primary" style="min-width:5.5rem">${escHtml(proto)}:${escHtml(port)}</span>
+              <span class="text-muted small" style="min-width:14rem">${escHtml(app)}</span>
+              <span class="text-muted small text-end" style="min-width:3.5rem">${totalCount.toLocaleString()}×</span>
               <button class="btn btn-sm btn-outline-primary py-0 px-2"
                       onclick="populateGlobalPort('${escHtml(proto)}','${escHtml(port)}')">→ Global</button>
             </div>
