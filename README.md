@@ -34,9 +34,10 @@ in the profile.  Run `refresh_profiles.py` after each signature update to patch
 them in incrementally — only new signatures are written, existing overrides are
 left untouched.
 
-The script reads `NSX_FQDN` and `PASSWORD` directly from `.credentials` (via
-the symlink to the shared labadmin credentials file) — no environment setup or
-wrapper script required.
+The script reads its NSX connection from `refresh_config.py`, which takes
+`NSX_URL`, `NSX_USER` and `NSX_PASSWORD` from environment variables (no password is
+stored in the file; set the variable, or edit the file). Cron jobs need
+`NSX_PASSWORD` set in the crontab or the job's environment.
 
 ### One-off refresh
 

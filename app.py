@@ -1,5 +1,6 @@
 """vDefend Virtual Patching Tool — stdlib only, no pip required."""
 import json
+import re
 import mimetypes
 import os
 
@@ -160,6 +161,10 @@ class Handler(BaseHTTPRequestHandler):
                 _state["last_sig_index"] = result
                 _ok(self, result)
 
+            elif path == "/api/nsx/signatures/search":
+                _ok(self, {"results": nsx_client.search_signatures(
+                    body["nsx_url"], body["username"], body["password"], body.get("query", ""))})
+
             elif path == "/api/nsx/app-ids":
                 result = nsx_client.get_app_id_index(
                     body["nsx_url"], body["username"], body["password"]
@@ -220,6 +225,9 @@ class Handler(BaseHTTPRequestHandler):
         # Accept "ports" (list) or legacy "port" (single string)
         rule_ports = body.get("ports") or ([body["port"]] if body.get("port") else [])
 
+        manual_mode = bool(body.get("manual_signatures", False))
+        manual_ids = [x for x in re.split(r"[,\s]+", str(body.get("manual_signature_ids", ""))) if x.isdigit()]
+
         # Rule-level action only; signature default actions are left unchanged.
         rule_action = "DETECT" if action == "DETECT" else "DETECT_PREVENT"
 
@@ -229,6 +237,17 @@ class Handler(BaseHTTPRequestHandler):
         if not matched_cves:
             _err(self, "No IDPS signatures found for selected CVEs.")
             return
+
+        manual_ids_all = None
+        if manual_mode:
+            manual_ids_all = []
+            # Manual mode: CVE-tagged signatures + any whose name/rule text mentions the CVE + user-listed IDs
+            tagged = {str(sg["sig_id"]) for sgs in matched_cves.values() for sg in sgs}
+            mentions = [sg["sig_id"] for cv in cve_list
+                        for sg in nsx_client.search_signatures(url, user, pwd, cv.upper().replace("CVE-", ""))]
+            for sid in mentions + manual_ids:
+                if sid not in tagged and sid not in manual_ids_all:
+                    manual_ids_all.append(sid)
 
         # Build port groups first — determines single vs multi-port tagging strategy
         host_port_list = body.get("host_ports", [])
@@ -288,6 +307,7 @@ class Handler(BaseHTTPRequestHandler):
         profile_r = nsx_client.create_profile(
             url, user, pwd, run_id, profile_name, matched_cves,
             rule_action=rule_action, nsx_version=nsx_version,
+            manual_signature_ids=manual_ids_all,
         )
         rule_tag = "IDS-" + ",".join(cve_list)
 

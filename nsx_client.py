@@ -1,6 +1,7 @@
 """NSX vDefend IDPS API client — stdlib only."""
 import io
 import json
+import os
 import re
 import ssl
 import urllib.error
@@ -15,6 +16,23 @@ _SSL_CTX.verify_mode = ssl.CERT_NONE
 
 TIMEOUT = 120
 POLICY = "/policy/api/v1"
+
+def search_signatures(url: str, username: str, password: str, text: str, limit: int = 100) -> list:
+    """Find IDS signatures whose name or rule text contains `text` (case-insensitive, de-duplicated by ID)."""
+    url = _clean_url(url)
+    term = re.sub(r"[^A-Za-z0-9_.\-]", "", text or "")
+    if len(term) < 3:
+        return []
+    q = f"resource_type:IdsSignature AND (name:*{term}* OR signature:*{term}* OR cves:*{term}*)"
+    data = _req(f"{url}{POLICY}/search/query?query={urllib.parse.quote(q)}&page_size=1000",
+                username=username, password=password)
+    out: dict = {}
+    for r in data.get("results", []):
+        sid = str(r.get("signature_id") or r.get("id") or "")
+        if sid and sid not in out:
+            out[sid] = {"sig_id": sid, "name": r.get("name", ""), "severity": r.get("severity", ""),
+                        "action": r.get("action", ""), "cves": r.get("cves") or []}
+    return sorted(out.values(), key=lambda x: x["sig_id"])[:limit]
 
 
 def _auth_header(username: str, password: str) -> str:
@@ -66,6 +84,11 @@ def _needs_exclusion_approach(version_str: str) -> bool:
     major = t[0]
     minor = t[1] if len(t) > 1 else 0
     return major <= 4 or (major == 9 and minor == 0)
+
+
+def _supports_cve_criteria(version_str: str) -> bool:
+    """IdsProfileFilterCriteria filter_name=CVE is only accepted from NSX 9.1.1.0."""
+    return _version_tuple(version_str)[:3] >= (9, 1, 1)
 
 
 def get_nsx_version(url: str, username: str, password: str) -> str:
@@ -183,7 +206,7 @@ def index_signatures(url: str, username: str, password: str, cve_list: list) -> 
     for i in range(0, len(nsx_cves), batch_size):
         batch = nsx_cves[i:i+batch_size]
 
-        cve_queries = [f"cves:{c}" for c in batch]
+        cve_queries = [f"cves:{c}" for c in batch] + [f"cves:CVE-{c}" for c in batch]
         or_clause = " OR ".join(cve_queries)
         query = f"resource_type:IdsSignature AND ({or_clause})"
 
@@ -199,7 +222,9 @@ def index_signatures(url: str, username: str, password: str, cve_list: list) -> 
                 for cv in raw_cves:
                     cv_upper = cv.upper()
                     normalized_cve = f"CVE-{cv_upper}" if not cv_upper.startswith("CVE-") else cv_upper
-                    if normalized_cve in cve_to_sigs:
+                    sid = sig.get("id") or sig.get("signature_id")
+                    if normalized_cve in cve_to_sigs and not any(
+                            x["sig_id"] == sid for x in cve_to_sigs[normalized_cve]):
                         cve_to_sigs[normalized_cve].append({
                             "sig_id": sig.get("id") or sig.get("signature_id"),
                             "sig_name": sig.get("name") or sig.get("display_name", ""),
@@ -272,6 +297,19 @@ def tag_vm_by_ip(url: str, username: str, password: str, ip_address: str, cve_li
         return {"tagged": False, "ip": ip_address}
 
     print(f"Found VM {vm_id} for {ip_address}. Applying tags...")
+
+    if extra_tags:
+        wanted = {t["tag"] for t in extra_tags if t.get("scope") == "DestPort"}
+        cur = _req(f"{url}{POLICY}/search/query?query="
+                   + urllib.parse.quote(f"resource_type:VirtualMachine AND external_id:{vm_id}"),
+                   username=username, password=password)
+        stale = [{"scope": "DestPort", "tag": t["tag"]}
+                 for r in (cur or {}).get("results", []) for t in r.get("tags", [])
+                 if t.get("scope") == "DestPort" and t["tag"] not in wanted]
+        if stale:
+            _req(f"{url}/api/v1/fabric/virtual-machines?action=remove_tags",
+                 method="POST", body={"external_id": vm_id, "tags": stale},
+                 username=username, password=password)
 
     tags = [{"scope": "Vulnerability", "tag": cve} for cve in cve_list[:30]]
     if extra_tags:
@@ -481,6 +519,7 @@ def create_profile(
     url: str, username: str, password: str,
     run_id: str, profile_name: str, matched_cves: dict,
     rule_action: str = "DETECT_PREVENT", nsx_version: str = "",
+    manual_signature_ids: list = None,
 ) -> dict:
     url = _clean_url(url)
 
@@ -568,53 +607,100 @@ def create_profile(
         }
 
     else:
-        # Modern NSX (9.1+): include all system signatures at all severities, then
-        # explicitly enable and set action for each CVE-matched signature via overrides.
-        # NSX's CVE criteria filter does not reliably match non-standard CVE numbers
-        # (e.g. 6-digit NNNNNNs like 2026-109618), so we skip criteria and use the
-        # IDS rule's scope (destination groups) to provide targeting instead.
+        # NSX 9.1+. 9.1.1+ selects signatures with the CVE criteria filter; 9.1.0
+        # lists the CVE signature IDs explicitly (include_system_signatures=false,
+        # included_signatures=[...]), matching "Manage signatures by Signature IDs".
         profile_id = _profile_id_for_cves(list(matched_cves.keys()))
+        # Companion signatures have no CVE tag, so the CVE filter can't carry them;
+        # NSX forbids mixing criteria with included_signatures, so use explicit IDs.
+        companions = [str(x) for x in (manual_signature_ids or [])]
+        use_cve_filter = _supports_cve_criteria(nsx_version) and not companions
 
         seen: set = set()
         overrides = []
+        included_by_sid: dict = {}
         for sigs in matched_cves.values():
             for sig in sigs:
                 sid = sig.get("sig_id")
                 if not sid or sid in seen:
                     continue
                 seen.add(sid)
-                if rule_action == "DETECT_PREVENT" and _should_escalate(sig.get("action", "")):
+                escalate = rule_action == "DETECT_PREVENT" and _should_escalate(sig.get("action", ""))
+                entry = {"signature_id": str(sid), "is_custom_signature": False}
+                if escalate:
                     overrides.append({"signature_id": sid, "enable": True, "action": "REJECT"})
-                # else: include_system_signatures:true already enables at default action; no override needed
+                    entry["action"] = "REJECT"
+                included_by_sid[str(sid)] = entry
+        for sid in companions:
+            entry = {"signature_id": sid, "is_custom_signature": False}
+            if rule_action == "DETECT_PREVENT":
+                entry["action"] = "REJECT"
+            included_by_sid[sid] = entry
 
         profile_endpoint = f"{url}{POLICY}/infra/settings/firewall/security/intrusion-services/profiles/{profile_id}"
         existing_overrides_by_sid: dict = {}
+        existing_included_by_sid: dict = {}
+        existing_revision = None
         method = "PUT"
         try:
             existing = _req(profile_endpoint, username=username, password=password)
             method = "PATCH"
-            # Preserve existing overrides (e.g. manually added sigs lacking CVE enrichment)
+            existing_revision = existing.get("_revision")
+            # Preserve existing entries (e.g. manually added sigs lacking CVE enrichment)
             for entry in existing.get("overridden_signatures", []):
                 sid = str(entry.get("signature_id", ""))
                 if sid:
                     existing_overrides_by_sid[sid] = entry
-            print(f"Profile {profile_id} exists ({len(existing_overrides_by_sid)} existing overrides) — merging")
+            for entry in existing.get("included_signatures", []):
+                sid = str(entry.get("signature_id", ""))
+                if sid:
+                    existing_included_by_sid[sid] = {
+                        k: v for k, v in entry.items()
+                        if k in ("signature_id", "is_custom_signature", "action")
+                    }
+            print(f"Profile {profile_id} exists — merging")
         except Exception:
             print(f"Profile {profile_id} not found — creating")
 
-        # Our CVE-derived overrides take precedence; unknown existing ones are kept as-is
+        # Our CVE-derived entries take precedence; unknown existing ones are kept as-is
         merged: dict = {**existing_overrides_by_sid}
         for o in overrides:
             merged[str(o["signature_id"])] = o
 
-        body = {
-            "display_name": profile_name,
-            "criteria": [],
-            "overridden_signatures": list(merged.values()),
-            "profile_severity": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "SUSPICIOUS"],
-            "include_system_signatures": True,
-            "include_custom_signatures": False,
-        }
+        if use_cve_filter:
+            # One criterion holding every CVE: NSX requires an odd-sized criteria list
+            # (entries alternate with conjunction operators, error 523661).
+            cve_values = []
+            for cve in sorted(matched_cves.keys()):
+                m = re.fullmatch(r"(?:CVE-)?(\d{4})-(\d{4,})", cve.strip().upper())
+                if m:
+                    cve_values.append(f"{m.group(1)}-{m.group(2)}")
+            criteria = [{
+                "filter_name": "CVE",
+                "filter_value": cve_values,
+                "resource_type": "IdsProfileFilterCriteria",
+            }] if cve_values else []
+            body = {
+                "display_name": profile_name,
+                "criteria": criteria,
+                "overridden_signatures": list(merged.values()),
+                "profile_severity": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "SUSPICIOUS"],
+                "include_system_signatures": True,
+                "include_custom_signatures": False,
+            }
+        else:
+            # Full replace (PUT + _revision) so leftover overrides/severity from an older-style profile are dropped
+            method = "PUT"
+            # NSX rejects included_signatures alongside criteria/severity/overridden_signatures
+            # (error 613018); per-signature actions live on the included entries instead.
+            body = {
+                "display_name": profile_name,
+                "included_signatures": list({**existing_included_by_sid, **included_by_sid}.values()),
+                "include_system_signatures": False,
+                "include_custom_signatures": False,
+            }
+            if existing_revision is not None:
+                body["_revision"] = existing_revision
         _req(profile_endpoint, method=method, body=body, username=username, password=password)
         return {
             "profile_id": profile_id,
