@@ -6,8 +6,8 @@ signature set, diffs it against the profile's existing exclusion list, and
 patches in any new signatures.  Profiles that are already up to date are
 skipped with no API write.
 
-Credentials are read from ../.credentials (the labadmin repo credentials file).
-No wrapper script or environment setup required — just run directly:
+Connection settings live in refresh_config.py (NSX_URL, NSX_USER, NSX_PASSWORD env vars).
+Run directly:
 
     python3 refresh_profiles.py
 
@@ -24,32 +24,9 @@ from pathlib import Path
 # Allow running from any directory
 sys.path.insert(0, str(Path(__file__).parent))
 import nsx_client
+import refresh_config
 
 STATE_FILE  = Path(__file__).parent / "profiles_state.json"
-CREDS_FILE  = Path(__file__).parent / ".credentials"
-
-
-def _load_credentials(path: Path) -> dict:
-    """Parse a bash export KEY=VALUE credentials file into a plain dict."""
-    creds = {}
-    if not path.exists():
-        return creds
-    for line in path.read_text().splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[7:]
-        if "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        key = key.strip()
-        val = val.strip()
-        # Strip surrounding matching quotes
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
-            val = val[1:-1]
-        creds[key] = val
-    return creds
 
 
 def load_state() -> dict:
@@ -63,17 +40,13 @@ def save_state(state: dict):
 
 
 def main():
-    creds = _load_credentials(CREDS_FILE)
+    nsx_host = refresh_config.NSX_URL
+    nsx_user = refresh_config.NSX_USER
+    nsx_pass = refresh_config.NSX_PASSWORD
 
-    # NSX_FQDN and PASSWORD come from the shared .credentials file.
-    # Any of these can be overridden with an environment variable.
-    nsx_host = os.environ.get("NSX_URL") or f"https://{creds.get('NSX_FQDN', '')}"
-    nsx_user = os.environ.get("NSX_USER") or creds.get("NSX_USER", "admin")
-    nsx_pass = os.environ.get("NSX_PASS") or creds.get("PASSWORD", "")
-
-    if not nsx_host.startswith("http") or not nsx_pass:
-        print(f"ERROR: could not load NSX credentials from {CREDS_FILE}", file=sys.stderr)
-        print("Ensure NSX_FQDN and PASSWORD are set in .credentials, or set NSX_URL / NSX_PASS env vars.", file=sys.stderr)
+    if not nsx_host.startswith("http") or "example.com" in nsx_host or not nsx_pass:
+        print("ERROR: NSX connection not configured. Edit refresh_config.py or set the "
+              "NSX_URL / NSX_USER / NSX_PASSWORD environment variables.", file=sys.stderr)
         sys.exit(1)
 
     print(f"[{_now()}] Connecting to {nsx_host}")

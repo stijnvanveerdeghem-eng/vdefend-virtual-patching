@@ -801,6 +801,8 @@ async function deploy() {
       rule_name: ruleN,
       run_id: rid,
       host_ports: hostPorts,
+      manual_signatures: document.getElementById('advCompanionSigs').checked,
+      manual_signature_ids: document.getElementById('manualSigIds').value,
       ...(ports.length ? { protocol: protocol || 'TCP', ports } : {}),
     });
 
@@ -1197,3 +1199,39 @@ function escHtml(str) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 }
+
+
+// ── Manual signature selection ──
+(function () {
+  const $ = id => document.getElementById(id);
+  const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  $('advCompanionSigs').addEventListener('change', e => $('manualSigBox').classList.toggle('d-none', !e.target.checked));
+
+  async function doSearch() {
+    const q = $('sigSearchText').value.trim();
+    if (q.length < 3) { $('sigSearchStatus').textContent = 'Enter at least 3 characters.'; return; }
+    $('sigSearchStatus').textContent = 'Searching...';
+    $('sigSearchRows').innerHTML = '';
+    try {
+      const res = await apiPost('/api/nsx/signatures/search', {
+        nsx_url: $('nsxUrl').value.trim(), username: $('nsxUser').value.trim(), password: $('nsxPass').value, query: q,
+      });
+      const rows = res.results || [];
+      $('sigSearchStatus').textContent = `${rows.length} signature(s)${rows.length >= 100 ? ' (first 100 shown, refine the search)' : ''}`;
+      $('sigSearchRows').innerHTML = rows.map(r => `<tr>
+        <td><input type="checkbox" class="sig-pick" value="${esc(r.sig_id)}"></td><td>${esc(r.sig_id)}</td><td>${esc(r.name)}</td>
+        <td>${esc(r.severity)}</td><td>${esc(r.action)}</td><td>${esc((r.cves || []).join(', '))}</td></tr>`).join('');
+    } catch (err) {
+      $('sigSearchStatus').textContent = 'Search failed: ' + err.message;
+    }
+  }
+  $('manualSigSearchBtn').addEventListener('click', () => bootstrap.Modal.getOrCreateInstance($('sigSearchModal')).show());
+  $('sigSearchGo').addEventListener('click', doSearch);
+  $('sigSearchText').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
+  $('sigSearchAdd').addEventListener('click', () => {
+    const cur = $('manualSigIds').value.split(/[,\s]+/).filter(Boolean);
+    document.querySelectorAll('.sig-pick:checked').forEach(c => { if (!cur.includes(c.value)) cur.push(c.value); });
+    $('manualSigIds').value = cur.join(', ');
+    bootstrap.Modal.getInstance($('sigSearchModal')).hide();
+  });
+})();
